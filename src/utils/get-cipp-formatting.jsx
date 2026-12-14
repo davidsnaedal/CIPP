@@ -6,6 +6,7 @@ import { Box } from '@mui/system'
 import { formatCellText } from '../components/CippTable/CippCellText'
 import { CippCopyToClipBoard } from '../components/CippComponents/CippCopyToClipboard'
 import { getCippLicenseTranslation } from './get-cipp-license-translation'
+import { formatBytes } from './instance-diagnostics'
 import CippDataTableButton from '../components/CippTable/CippDataTableButton'
 
 /**
@@ -32,11 +33,13 @@ import {
   formatCaCoverageReason,
   formatCaCoverageReasons,
 } from './format-ca-coverage-reason'
+import { getImpactResultColor, getImpactResultLabel } from './ca-policy-impact'
 import { getSignInErrorCodeTranslation } from './get-cipp-signin-errorcode-translation'
 import { CollapsibleChipList } from '../components/CippComponents/CollapsibleChipList'
 import countryList from '../data/countryList.json'
 import { getStandards } from './standards-data'
 import { parseCippDate } from './parse-cipp-date'
+import { archiveStatusLabel } from './sharepoint-archive'
 
 // Helper function to convert country codes to country names
 const getCountryNameFromCode = (countryCode) => {
@@ -80,6 +83,7 @@ const readablePolicyTypeName = (value) => {
 }
 
 const absoluteDateArray = [
+  'uploadedDate',
   'WindowStart',
   'WindowEnd',
   'CreatedUtc',
@@ -110,6 +114,8 @@ const timeAgoArray = [
   'lastRemediated', // Baselines
   'deviationAt', // Baselines
   'deviationExpires', // Baselines
+  'overrideAt', // Baselines
+  'overrideExpires', // Baselines
   'enteredStageAt', // Baselines
   'LastRefresh',
   'createdDateTime',
@@ -139,6 +145,11 @@ const timeAgoArray = [
   'RecordedAt', // Container update history
   'directTenantAuthDate', // Direct tenant service account
   'ServiceAccountLastAuth', // Direct tenant service account
+  'firstSync', // Mailbox mobile devices
+  'lastSyncAttempt', // Mailbox mobile devices
+  'lastSuccessSync', // Mailbox mobile devices
+  'accountOnlyWipeRequestTime', // Mailbox mobile devices
+  'accountOnlyWipeAckTime', // Mailbox mobile devices
 ]
 
 const matchDateTime =
@@ -361,8 +372,10 @@ export const getCippFormatting = (
   if (
     cellName === 'prohibitSendReceiveQuotaInBytes' ||
     cellName === 'storageUsedInBytes' ||
+    cellName === 'fileStreamSizeInBytes' ||
     cellName === 'cleanupReclaimBytes' ||
     cellName === 'versionEstimateBytes' ||
+    cellName === 'packageSizeInBytes' ||
     cellName === 'ArchiveSize'
   ) {
     //convert bytes to GB
@@ -370,6 +383,7 @@ export const getCippFormatting = (
     if (bytes === null || bytes === undefined) {
       if (
         cellName === 'cleanupReclaimBytes' ||
+        cellName === 'packageSizeInBytes' ||
         cellName === 'versionEstimateBytes'
       ) {
         return isText ? '—' : formatCellText('—', isText)
@@ -387,8 +401,15 @@ export const getCippFormatting = (
     ) {
       return isText ? '—' : formatCellText('—', isText)
     }
+    if (cellName === 'packageSizeInBytes') {
+      return formatCellText(formatBytes(bytes), isText)
+    }
     const gb = bytes / 1024 / 1024 / 1024
     return formatCellText(`${gb.toFixed(2)} GB`, isText)
+  }
+
+  if (cellName === 'archiveStatus' && archiveStatusLabel(data) !== data) {
+    return formatCellText(archiveStatusLabel(data), isText)
   }
 
   if (cellName === 'cleanupSignals') {
@@ -508,6 +529,7 @@ export const getCippFormatting = (
   if (
     cellName === 'percentOfTenant' ||
     cellName === 'percentOfSite' ||
+    cellName === 'versionPercent' ||
     cellName === 'percentUsed'
   ) {
     if (data === undefined || data === null || data === '') {
@@ -581,15 +603,17 @@ export const getCippFormatting = (
     )
   }
 
-  if (cellName === 'ScoreExplanation') {
+  // Findings are {Check, Finding} objects and fall through to the table button; older results are one string.
+  if (cellName === 'ScoreExplanation' && (typeof data === 'string' || (Array.isArray(data) && !data.length))) {
+    const label = typeof data === 'string' ? data : 'No issues'
     return isText ? (
-      data
+      label
     ) : (
-      <Chip variant="outlined" label={data} size="small" color="info" />
+      <Chip variant="outlined" label={label} size="small" color="info" />
     )
   }
 
-  if (cellName === 'DMARCActionPolicy') {
+  if (cellName === 'DMARCActionPolicy' || cellName === 'DMARCSubdomainPolicy') {
     if (data === '') {
       data = 'No DMARC Action'
     }
@@ -825,7 +849,7 @@ export const getCippFormatting = (
   if (cellName === 'sourceTemplate') {
     // Baselines: which template's configuration is effective for this row
     if (isText) return data
-    const color = data === 'Tenant Override' ? 'success' : 'info'
+    const color = data === 'Tenant Override' ? 'warning' : 'info'
     return <Chip variant="outlined" label={data} size="small" color={color} />
   }
 
@@ -1174,6 +1198,18 @@ export const getCippFormatting = (
     ) : (
       <CippDataTableButton data={data} tableTitle="Assigned Groups" />
     )
+  }
+
+  // Template usage (Intune templates): one chip per baseline / standards template that
+  // references the template, instead of an opaque "N items" button (#1220).
+  if (
+    cellName === 'usage' &&
+    Array.isArray(data) &&
+    data.length > 0 &&
+    data.every((entry) => typeof entry?.label === 'string')
+  ) {
+    const labels = data.map((entry) => entry.label)
+    return isText ? labels.join(', ') : renderChipList(labels, 3)
   }
 
   // handle role members
@@ -1556,6 +1592,23 @@ export const getCippFormatting = (
 
   if (cellName === 'AutoMapUrl') {
     return isText ? data : <CippCopyToClipBoard text={data} />
+  }
+
+  // CA policy usage report: how the policy itself evaluated for a sampled sign-in.
+  if (cellName === 'policyResult') {
+    const label = getImpactResultLabel(data)
+    if (isText) {
+      return label
+    }
+    const tone = getImpactResultColor(data)
+    return (
+      <Chip
+        variant="outlined"
+        label={label}
+        size="small"
+        color={tone === 'neutral' ? 'default' : tone}
+      />
+    )
   }
 
   // CA policy identity coverage: grid shows a count/top-reason summary; full lists belong in off-canvas.
